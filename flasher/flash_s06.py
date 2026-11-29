@@ -136,21 +136,35 @@ def load_firmware(path: Path) -> tuple[bytes, str]:
     return data, "raw .crc.bin"
 
 
-def write_sector(bk: BK7231Serial, addr: int, blk: bytes) -> str:
-    """Write one 4 KiB sector, falling back to 256B/128B/64B chunks if 4K fails."""
-    bk.flash_erase_block(addr, EraseSize.SECTOR_4K)
-    try:
-        bk.command(BkFlashWrite4KCmnd(addr, blk))
-        bk.check_crc(addr, blk)
-        return "4K"
-    except ValueError as e4k:
-        bk.drain()
-        print(
-            f"  [0x{addr:06X}] 4K write failed ({e4k}); falling back to smaller chunks...",
-            flush=True,
-        )
+def write_sector(
+    bk: BK7231Serial,
+    addr: int,
+    blk: bytes,
+    preferred_chunk: str = "256",
+) -> str:
+    """Write one 4 KiB sector using 256B/128B/64B CMD_FlashWrite (or optional 4K).
 
-    for chunk_size in (256, 128, 64):
+    Raises ValueError if the bootloader stops responding (caller can reconnect
+    and retry with a smaller chunk size).
+    """
+    if preferred_chunk == "4k":
+        bk.flash_erase_block(addr, EraseSize.SECTOR_4K)
+        try:
+            bk.command(BkFlashWrite4KCmnd(addr, blk))
+            bk.check_crc(addr, blk)
+            return "4K"
+        except ValueError as e4k:
+            bk.drain()
+            print(
+                f"  [0x{addr:06X}] 4K write failed ({e4k}); falling back to smaller chunks...",
+                flush=True,
+            )
+            chunk_sizes = (256, 128, 64)
+    else:
+        start = int(preferred_chunk)
+        chunk_sizes = tuple(s for s in (256, 128, 64) if s <= start)
+
+    for chunk_size in chunk_sizes:
         sub = 0
         try:
             bk.drain()
@@ -167,9 +181,13 @@ def write_sector(bk: BK7231Serial, addr: int, blk: bytes) -> str:
                 f"  [0x{addr + sub:06X}] {chunk_size}B write failed ({e})",
                 flush=True,
             )
+            if "No response received" in str(e):
+                # BK7238 ROM bootloader wedged (e.g. Puya P25Q16H 4K-write hang):
+                # fail fast so caller can prompt for CEN->GND reset and resume.
+                raise
 
     raise ValueError(
-        f"Failed to write sector 0x{addr:06X} with 4K, 256B, 128B, and 64B chunks"
+        f"Failed to write sector 0x{addr:06X} with {', '.join(f'{c}B' for c in chunk_sizes)} chunks"
     )
 
 
@@ -196,6 +214,13 @@ def parse_args() -> argparse.Namespace:
         help="Flashing baud rate (default: 115200; safest over pogo pins).",
     )
     parser.add_argument(
+        "-c",
+        "--chunk-size",
+        choices=("256", "128", "64", "4k"),
+        default="256",
+        help="Flash write chunk mode (default: 256 = avoids BK7238/P25Q16H 4K hang at ~same speed).",
+    )
+    parser.add_argument(
         "-t",
         "--timeout",
         type=float,
@@ -210,28 +235,17 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> int:
-    args = parse_args()
-    full_data, source_desc = load_firmware(args.firmware)
-    port = args.port or detect_port()
-
-    print(f"Firmware: {args.firmware} ({len(full_data):,} bytes, {source_desc})", flush=True)
-    print(f"Port:     {port} @ {args.baud} baud", flush=True)
-    print(
-        f"Waiting for BK7238 bootloader (timeout {args.timeout:.0f}s) — "
-        "tap CEN (Pin 3) -> GND or power-cycle USB...",
-        flush=True,
-    )
-
+def open_link(port: str, baud: int, timeout: float, prompt: str) -> BK7231Serial:
+    """Open serial link, connect to BK72xx bootloader, and unprotect flash."""
+    print(prompt, flush=True)
     bk = BK7231Serial(
         port=port,
-        baudrate=args.baud,
+        baudrate=baud,
         link_baudrate=115200,
-        link_timeout=args.timeout,
+        link_timeout=timeout,
         cmnd_timeout=3.0,
     )
     bk.info = lambda *msg: print(" ", *msg, flush=True)
-
     try:
         bk.connect()
         print(
@@ -239,31 +253,88 @@ def main() -> int:
             flush=True,
         )
         bk.flash_unprotect()
+        return bk
+    except Exception:
+        bk.close()
+        raise
+
+
+def main() -> int:
+    args = parse_args()
+    full_data, source_desc = load_firmware(args.firmware)
+    port = args.port or detect_port()
+    chunk_mode = args.chunk_size
+
+    print(f"Firmware: {args.firmware} ({len(full_data):,} bytes, {source_desc})", flush=True)
+    print(f"Port:     {port} @ {args.baud} baud (chunk mode: {chunk_mode})", flush=True)
+
+    bk: BK7231Serial | None = None
+    try:
+        bk = open_link(
+            port=port,
+            baud=args.baud,
+            timeout=args.timeout,
+            prompt=(
+                f"Waiting for BK7238 bootloader (timeout {args.timeout:.0f}s) — "
+                "tap CEN (Pin 3) -> GND or power-cycle USB..."
+            ),
+        )
 
         total = len(full_data)
         end_addr = APP_START + total
         t0 = time.time()
         skipped = 0
         written = 0
+        addr = APP_START
 
-        for addr in range(APP_START, end_addr, 4096):
+        while addr < end_addr:
             off = addr - APP_START
             blk = full_data[off : off + 4096]
             if len(blk) < 4096:
                 blk += b"\xff" * (4096 - len(blk))
 
-            if bk.read_flash_range_crc(addr, addr + 4096) == crc32(blk):
-                skipped += 1
+            try:
+                if bk.read_flash_range_crc(addr, addr + 4096) == crc32(blk):
+                    skipped += 1
+                    addr += 4096
+                    continue
+
+                mode = write_sector(bk, addr, blk, preferred_chunk=chunk_mode)
+            except ValueError as err:
+                msg = str(err)
+                if "No response received" not in msg and "Incomplete response" not in msg:
+                    raise
+                if chunk_mode == "4k":
+                    chunk_mode = "256"
+                elif chunk_mode == "256":
+                    chunk_mode = "128"
+                elif chunk_mode == "128":
+                    chunk_mode = "64"
+                print(
+                    f"\n⚠️  Bootloader link lost at 0x{addr:06X} ({msg}).",
+                    flush=True,
+                )
+                bk.close()
+                bk = None
+                bk = open_link(
+                    port=port,
+                    baud=args.baud,
+                    timeout=args.timeout,
+                    prompt=(
+                        f"Tap CEN (Pin 3) -> GND (or power-cycle USB) to resume at 0x{addr:06X} "
+                        f"using {chunk_mode}B chunks..."
+                    ),
+                )
                 continue
 
-            mode = write_sector(bk, addr, blk)
             written += 1
             pct = min(100.0, (addr + 4096 - APP_START) * 100.0 / total)
-            if written == 1 or written % 10 == 0 or mode != "4K" or addr + 4096 >= end_addr:
+            if written == 1 or written % 10 == 0 or addr + 4096 >= end_addr:
                 print(
                     f"  0x{addr:06X} [{pct:5.1f}%] ({mode}, {time.time() - t0:4.1f}s)",
                     flush=True,
                 )
+            addr += 4096
 
         print(
             f"Sectors written: {written}, skipped (already matching): {skipped}. "
@@ -281,7 +352,8 @@ def main() -> int:
         print("\nCancelled.", file=sys.stderr)
         return 130
     finally:
-        bk.close()
+        if bk is not None:
+            bk.close()
 
     return 0
 

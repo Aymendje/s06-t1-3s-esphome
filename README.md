@@ -187,11 +187,11 @@ Done! Device rebooted into ESPHome.
 
 #### Why `flash_s06.py` instead of `ltchiptool flash write`?
 
-Standard `ltchiptool flash write` uses 4 KiB `CMD_FlashWrite4K` writes at higher baud rates, which frequently hangs mid-flash (around `0xB7000`) on the **BK7238 + Puya `P25Q16H`** flash combination. `flash_s06.py`:
+Standard `ltchiptool flash write` uses 4 KiB `CMD_FlashWrite4K` writes, which can lock up the ROM bootloader mid-flash (commonly around `0x0B7000`) on the **BK7238 + Puya `P25Q16H`** flash combination. `flash_s06.py`:
 1. Extracts the `0x011000` BK72xx app image straight out of ESPHome's `.uf2` (or accepts a raw `.crc.bin`).
-2. Stays at **115200 baud** for rock-solid communication over pogo pins.
-3. Checks every 4 KiB sector's on-chip CRC32 before erasing — if a pogo pin slips at 70%, re-running skips all already-written sectors and resumes in seconds.
-4. Automatically falls back from **4K → 256B → 128B → 64B** `CMD_FlashWrite` chunks on any stubborn sector.
+2. Stays at **115200 baud** and writes **256-byte `CMD_FlashWrite` chunks** by default (~0.54 s per 4 KiB sector — nearly identical to 4K speed while avoiding the `0x0B7000` 4K-write hang).
+3. Checks every 4 KiB sector's on-chip CRC32 before erasing — if a pogo pin slips at 85%, re-running skips all already-written sectors in seconds and resumes right where it left off.
+4. Automatically prompts to reconnect and step down chunk size (`256B → 128B → 64B`) if the bootloader ever drops mid-flash.
 5. Verifies the entire image via on-chip CRC32 and reboots straight into ESPHome.
 
 ### Step 4: Adopt in Home Assistant & Future OTA Updates
@@ -227,6 +227,7 @@ From there you can either:
 
 | Symptom | Likely Cause & Fix |
 |---|---|
+| USB-C S06 unit doesn't light up when plugged in | Many USB-C S06 batches omit the two **5.1 kΩ `CC1`/`CC2` pull-down resistors**, so USB-C-to-C PD chargers output 0 V. Use a **USB-A → USB-C cable** on a 5 V USB-A adapter. (Also note: once `0x011000` is erased during a partial flash, the LED stays off until flashing finishes — verify `3.3 V` on the `3V3` pad.) |
 | Flasher never links (blue LED turns off on reset, then starts blinking normally ~3 s later) | **`TX` and `RX` are swapped** (must be crossed: `TXD → RX1`, `RXD → TX1`), or `GND` isn't making solid contact. Verify continuity from the T1-3S castellated pads to the CP2102 pins with a multimeter. |
 | Immediate garbage / loopback echo when connecting | The `TX1` and `RX1` pogo barrels or Dupont pins are touching above the jig. Separate them with a tiny piece of tape or heat-shrink and verify no continuity between `TX` and `RX`. |
 | Write fails or drops mid-flash | A pogo pin shifted while writing. Re-seat the jig and re-run `flash_s06.py` — already-matching 4K sectors are skipped automatically so it picks right back up. |
