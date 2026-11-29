@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10,<3.13"
+# dependencies = ["ltchiptool"]
+# ///
+"""Serial flasher for Tuya S06 (T1-3S / BK7238) IR Blasters running ESPHome.
+
+Why a custom flasher instead of plain `ltchiptool flash write`?
+Newer Tuya S06 boards (PCB `S06-CB3S V1.3 2025-10-22` with T1-3S / BK7238) ship
+with a Puya P25Q16H 2 MiB flash chip (JEDEC ID 0x85 0x20 0x15) that frequently
+hangs mid-flash on 4K `CMD_FlashWrite4K` writes over UART.
+
+This script:
+  - Accepts ESPHome's compiled `firmware.uf2` (or `firmware.bin` / `.crc.bin`)
+    directly and extracts the 0x011000 app partition automatically.
+  - Uses `bk7231tools`' native `BK7231Serial.connect()` at 115200 baud for
+    reliable linking over pogo pins.
+  - Skips already-matching 4K sectors by on-chip CRC32 for instant resume if
+    a pogo pin slips mid-flash.
+  - Writes 4K sectors with automatic 256B -> 128B -> 64B `CMD_FlashWrite`
+    fallback whenever a 4K write stalls or fails CRC.
+  - Verifies the full on-chip CRC32 and reboots straight into ESPHome.
+
+Usage:
+    uv run flasher/flash_s06.py esphome/.esphome/build/s06-ir-blaster/.pioenvs/s06-ir-blaster/firmware.uf2
+    uv run flasher/flash_s06.py path/to/firmware.crc.bin --port /dev/cu.usbserial-0001
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import sys
+import time
+from pathlib import Path
+from zlib import crc32
+
+import ltchiptool  # noqa: F401  # must be imported before uf2tool to avoid circular import
+from bk7231tools.serial import BK7231Serial
+from bk7231tools.serial.base import EraseSize
+from bk7231tools.serial.base.packets import (
+    BkFlashWrite4KCmnd,
+    BkFlashWriteCmnd,
+)
+from serial.tools import list_ports
+from uf2tool import UploadContext
+from uf2tool.models import UF2
+from uf2tool.models.enums import OTAScheme
+
+APP_START = 0x011000
+UF2_MAGIC = b"UF2\n"
+SILABS_VID = 0x10C4  # Silicon Labs CP210x
+USB_UART_VIDS = {
+    0x10C4,  # Silicon Labs CP210x
+    0x1A86,  # WCH CH340 / CH341 / CH9102
+    0x0403,  # FTDI FT232R / FT2232
+    0x067B,  # Prolific PL2303
+}
+
+
+def detect_port() -> str:
+    """Auto-detect a connected USB-to-UART adapter across macOS, Linux, and Windows."""
+    ports = list(list_ports.comports())
+
+    # Prefer known USB-UART bridges (CP2102 first), skipping Bluetooth / debug ports.
+    candidates = [
+        p
+        for p in ports
+        if p.vid in USB_UART_VIDS
+        or any(
+            hint in (p.device or "").lower()
+            for hint in ("usbserial", "slab_usbtouart", "ttyusb", "ttyacm")
+        )
+    ]
+    # On macOS, prefer /dev/cu.* over /dev/tty.*
+    candidates.sort(
+        key=lambda p: (
+            0 if p.vid == SILABS_VID else 1,
+            0 if p.device.startswith("/dev/cu.") else 1,
+            p.device,
+        )
+    )
+
+    if len(candidates) == 1:
+        return candidates[0].device
+    if len(candidates) > 1:
+        if candidates[0].vid == SILABS_VID and sum(p.vid == SILABS_VID for p in candidates) == 1:
+            return candidates[0].device
+        listing = "\n".join(f"  - {p.device} ({p.description})" for p in candidates)
+        sys.exit(f"Multiple USB-UART adapters found. Pass --port explicitly:\n{listing}")
+
+    # Fallback glob for environments where pyserial metadata is sparse.
+    fallback = sorted(
+        glob.glob("/dev/cu.usbserial-*")
+        + glob.glob("/dev/cu.SLAB_USBtoUART*")
+        + glob.glob("/dev/ttyUSB*")
+        + glob.glob("/dev/ttyACM*")
+    )
+    if fallback:
+        return fallback[0]
+
+    sys.exit(
+        "No USB-UART adapter found. Connect your CP2102 adapter (and install Silicon Labs "
+        "VCP drivers if needed), or specify the port explicitly with --port."
+    )
+
+
+def load_firmware(path: Path) -> tuple[bytes, str]:
+    """Load a BK72xx app image from a UF2 archive or raw .crc.bin file."""
+    if not path.is_file():
+        sys.exit(f"Firmware file not found: {path}")
+
+    header = path.read_bytes()[:4]
+    if header == UF2_MAGIC:
+        with path.open("rb") as f:
+            uf2 = UF2(f)
+            uf2.read(block_tags=False)
+            ctx = UploadContext(uf2)
+            parts = ctx.collect_data(OTAScheme.FLASHER_SINGLE)
+
+        if APP_START not in parts:
+            offsets = ", ".join(f"0x{off:06X}" for off in sorted(parts)) or "none"
+            sys.exit(
+                f"UF2 file {path} does not contain an app partition at 0x{APP_START:06X} "
+                f"(found: {offsets}). Make sure it was built with `bk72xx: board: t1-3s`."
+            )
+
+        data = parts[APP_START].getvalue()
+        board = getattr(ctx, "board_name", None) or "unknown"
+        return data, f"UF2 (board={board}, extracted 0x{APP_START:06X})"
+
+    data = path.read_bytes()
+    if not data:
+        sys.exit(f"Firmware file is empty: {path}")
+    return data, "raw .crc.bin"
+
+
+def write_sector(bk: BK7231Serial, addr: int, blk: bytes) -> str:
+    """Write one 4 KiB sector, falling back to 256B/128B/64B chunks if 4K fails."""
+    bk.flash_erase_block(addr, EraseSize.SECTOR_4K)
+    try:
+        bk.command(BkFlashWrite4KCmnd(addr, blk))
+        bk.check_crc(addr, blk)
+        return "4K"
+    except ValueError as e4k:
+        bk.drain()
+        print(
+            f"  [0x{addr:06X}] 4K write failed ({e4k}); falling back to smaller chunks...",
+            flush=True,
+        )
+
+    for chunk_size in (256, 128, 64):
+        sub = 0
+        try:
+            bk.drain()
+            bk.flash_erase_block(addr, EraseSize.SECTOR_4K)
+            for sub in range(0, 4096, chunk_size):
+                chunk = blk[sub : sub + chunk_size]
+                if chunk.strip(b"\xff"):
+                    bk.command(BkFlashWriteCmnd(addr + sub, chunk))
+            bk.check_crc(addr, blk)
+            return f"{chunk_size}B"
+        except ValueError as e:
+            bk.drain()
+            print(
+                f"  [0x{addr + sub:06X}] {chunk_size}B write failed ({e})",
+                flush=True,
+            )
+
+    raise ValueError(
+        f"Failed to write sector 0x{addr:06X} with 4K, 256B, 128B, and 64B chunks"
+    )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Flash ESPHome firmware (.uf2 or .crc.bin) onto a Tuya S06 (T1-3S / BK7238).",
+    )
+    parser.add_argument(
+        "firmware",
+        type=Path,
+        help="Path to compiled ESPHome firmware (.uf2, firmware.bin, or .crc.bin)",
+    )
+    parser.add_argument(
+        "-p",
+        "--port",
+        default=None,
+        help="Serial port (e.g. /dev/cu.usbserial-0001, /dev/ttyUSB0, COM3). Auto-detected if omitted.",
+    )
+    parser.add_argument(
+        "-b",
+        "--baud",
+        type=int,
+        default=115200,
+        help="Flashing baud rate (default: 115200; safest over pogo pins).",
+    )
+    parser.add_argument(
+        "-t",
+        "--timeout",
+        type=float,
+        default=180.0,
+        help="Bootloader link timeout in seconds (default: 180).",
+    )
+    parser.add_argument(
+        "--no-reboot",
+        action="store_true",
+        help="Do not reboot the chip automatically after verification.",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    full_data, source_desc = load_firmware(args.firmware)
+    port = args.port or detect_port()
+
+    print(f"Firmware: {args.firmware} ({len(full_data):,} bytes, {source_desc})", flush=True)
+    print(f"Port:     {port} @ {args.baud} baud", flush=True)
+    print(
+        f"Waiting for BK7238 bootloader (timeout {args.timeout:.0f}s) — "
+        "tap CEN (Pin 3) -> GND or power-cycle USB...",
+        flush=True,
+    )
+
+    bk = BK7231Serial(
+        port=port,
+        baudrate=args.baud,
+        link_baudrate=115200,
+        link_timeout=args.timeout,
+        cmnd_timeout=3.0,
+    )
+    bk.info = lambda *msg: print(" ", *msg, flush=True)
+
+    try:
+        bk.connect()
+        print(
+            f"Linked! Chip: {bk.chip_type} | Bootloader: {bk.bootloader_type} | Flash: {bk.flash_params}",
+            flush=True,
+        )
+        bk.flash_unprotect()
+
+        total = len(full_data)
+        end_addr = APP_START + total
+        t0 = time.time()
+        skipped = 0
+        written = 0
+
+        for addr in range(APP_START, end_addr, 4096):
+            off = addr - APP_START
+            blk = full_data[off : off + 4096]
+            if len(blk) < 4096:
+                blk += b"\xff" * (4096 - len(blk))
+
+            if bk.read_flash_range_crc(addr, addr + 4096) == crc32(blk):
+                skipped += 1
+                continue
+
+            mode = write_sector(bk, addr, blk)
+            written += 1
+            pct = min(100.0, (addr + 4096 - APP_START) * 100.0 / total)
+            if written == 1 or written % 10 == 0 or mode != "4K" or addr + 4096 >= end_addr:
+                print(
+                    f"  0x{addr:06X} [{pct:5.1f}%] ({mode}, {time.time() - t0:4.1f}s)",
+                    flush=True,
+                )
+
+        print(
+            f"Sectors written: {written}, skipped (already matching): {skipped}. "
+            "Verifying full CRC32...",
+            flush=True,
+        )
+        bk.check_crc(APP_START, full_data)
+        print(f"100% CRC32 verified in {time.time() - t0:.1f}s!", flush=True)
+
+        if not args.no_reboot:
+            print("Rebooting into ESPHome...", flush=True)
+            bk.reboot_chip()
+            print("Done! Device rebooted into ESPHome.", flush=True)
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
+    finally:
+        bk.close()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

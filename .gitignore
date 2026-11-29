@@ -1,0 +1,19 @@
+# ESPHome build & secrets
+.esphome/
+secrets.yaml
+**/secrets.yaml
+
+# Compiled firmware images (contain embedded Wi-Fi/API secrets) & stock dumps
+*.bin
+*.uf2
+*.elf
+*.o
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

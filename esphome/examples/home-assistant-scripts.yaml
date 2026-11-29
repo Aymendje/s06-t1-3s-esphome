@@ -1,0 +1,34 @@
+# Home Assistant script examples for calling the ESPHome IR actions exposed by
+# `esphome/s06-ir-blaster.yaml`.
+#
+# Replace `s06_ir_blaster_xxxxxx` with your device's actual ESPHome name suffix.
+
+ir_send_nec_example:
+  alias: "IR: Switch KVM to Input 1 (NEC)"
+  sequence:
+    - action: esphome.s06_ir_blaster_xxxxxx_send_ir_nec
+      data:
+        address: 0x7F80
+        command: 0xFB04
+
+ir_send_pronto_example:
+  alias: "IR: Toggle TV Power (Pronto Hex)"
+  sequence:
+    - action: esphome.s06_ir_blaster_xxxxxx_send_ir_pronto
+      data:
+        data: >-
+          0000 006D 0022 0000 0156 00AB 0016 0015 0016 0015 0016 0015
+          0016 0015 0016 0015 0016 0015 0016 0015 0016 0015 0016 0040
+          0016 0040 0016 0040 0016 0040 0016 0040 0016 0040 0016 0040
+          0016 0040 0016 0015 0016 0015 0016 0040 0016 0015 0016 0015
+          0016 0015 0016 0015 0016 0015 0016 0040 0016 0040 0016 0015
+          0016 0040 0016 0040 0016 0040 0016 0040 0016 0040 0016 05F4
+
+ir_send_raw_example:
+  alias: "IR: Send Raw Pulse Timings (38 kHz)"
+  sequence:
+    - action: esphome.s06_ir_blaster_xxxxxx_send_ir_raw
+      data:
+        carrier_frequency: 38000
+        # Positive values = mark (IR LED on, µs), negative values = space (off, µs)
+        code: [9000, -4500, 560, -560, 560, -1690, 560]
