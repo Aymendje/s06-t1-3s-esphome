@@ -11,26 +11,26 @@ with a Puya P25Q16H 2 MiB flash chip (JEDEC ID 0x85 0x20 0x15) that frequently
 hangs mid-flash on 4K `CMD_FlashWrite4K` writes over UART.
 
 This script:
-  - Accepts ESPHome's compiled `firmware.uf2` (or `firmware.bin` / `.crc.bin`)
-    directly and extracts the 0x011000 app partition automatically.
+  - Auto-detects ESPHome's compiled `firmware.uf2` (or accepts any `.uf2` /
+    `firmware.bin` / `.crc.bin` path) and extracts the 0x011000 app partition.
   - Uses `bk7231tools`' native `BK7231Serial.connect()` at 115200 baud for
     reliable linking over pogo pins.
-  - Skips already-matching 4K sectors by on-chip CRC32 for instant resume if
-    a pogo pin slips mid-flash.
-  - Writes 4K sectors with automatic 256B -> 128B -> 64B `CMD_FlashWrite`
-    fallback whenever a 4K write stalls or fails CRC.
-  - Verifies the full on-chip CRC32 and reboots straight into ESPHome.
+  - Writes 256-byte `CMD_FlashWrite` chunks by default (~0.54s per 4K sector —
+    virtually identical to 4K speed while avoiding the 0x0B7000 4K-write hang).
+  - Skips already-matching 4K sectors by on-chip CRC32 for instant resume (and
+    faster reflashing when changing Wi-Fi credentials).
+  - Prompts to reconnect automatically if a pogo pin slips mid-flash, verifies
+    the full on-chip CRC32, and reboots straight into ESPHome.
 
 Usage:
-    uv run flasher/flash_s06.py esphome/.esphome/build/s06-ir-blaster/.pioenvs/s06-ir-blaster/firmware.uf2
-    uv run flasher/flash_s06.py path/to/firmware.crc.bin --port /dev/cu.usbserial-0001
+    uv run flasher/flash_s06.py
+    uv run flasher/flash_s06.py path/to/firmware.uf2 --port /dev/cu.usbserial-0001
 """
 
 from __future__ import annotations
 
 import argparse
 import glob
-import os
 import sys
 import time
 from pathlib import Path
@@ -43,6 +43,7 @@ from bk7231tools.serial.base.packets import (
     BkFlashWrite4KCmnd,
     BkFlashWriteCmnd,
 )
+from serial import SerialException
 from serial.tools import list_ports
 from uf2tool import UploadContext
 from uf2tool.models import UF2
@@ -50,6 +51,7 @@ from uf2tool.models.enums import OTAScheme
 
 APP_START = 0x011000
 UF2_MAGIC = b"UF2\n"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 SILABS_VID = 0x10C4  # Silicon Labs CP210x
 USB_UART_VIDS = {
     0x10C4,  # Silicon Labs CP210x
@@ -103,6 +105,42 @@ def detect_port() -> str:
     sys.exit(
         "No USB-UART adapter found. Connect your CP2102 adapter (and install Silicon Labs "
         "VCP drivers if needed), or specify the port explicitly with --port."
+    )
+
+
+def detect_firmware() -> Path:
+    """Find the most recently compiled ESPHome firmware.uf2 in this repository."""
+    default_candidates = [
+        REPO_ROOT / "esphome/.esphome/build/s06-ir-blaster/.pioenvs/s06-ir-blaster/firmware.uf2",
+        Path("esphome/.esphome/build/s06-ir-blaster/.pioenvs/s06-ir-blaster/firmware.uf2"),
+    ]
+    for candidate in default_candidates:
+        if candidate.is_file():
+            return candidate
+
+    found = sorted(
+        {
+            p.resolve()
+            for root in (REPO_ROOT / "esphome/.esphome/build", Path(".esphome/build"))
+            if root.is_dir()
+            for p in root.glob("*/.pioenvs/*/firmware.uf2")
+            if p.is_file()
+        },
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if len(found) == 1:
+        return found[0]
+    if len(found) > 1:
+        listing = "\n".join(f"  - {p}" for p in found)
+        sys.exit(
+            f"Multiple compiled firmware.uf2 files found. Pass one explicitly:\n{listing}"
+        )
+
+    sys.exit(
+        "No compiled firmware.uf2 found. Compile ESPHome first:\n"
+        "  cp esphome/secrets.yaml.example esphome/secrets.yaml   # edit Wi-Fi & keys\n"
+        "  uvx --python 3.12 esphome compile esphome/s06-ir-blaster.yaml"
     )
 
 
@@ -197,8 +235,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "firmware",
+        nargs="?",
         type=Path,
-        help="Path to compiled ESPHome firmware (.uf2, firmware.bin, or .crc.bin)",
+        default=None,
+        help="Path to compiled ESPHome firmware (.uf2, firmware.bin, or .crc.bin). Auto-detected if omitted.",
     )
     parser.add_argument(
         "-p",
@@ -261,11 +301,12 @@ def open_link(port: str, baud: int, timeout: float, prompt: str) -> BK7231Serial
 
 def main() -> int:
     args = parse_args()
-    full_data, source_desc = load_firmware(args.firmware)
+    fw_path = args.firmware or detect_firmware()
+    full_data, source_desc = load_firmware(fw_path)
     port = args.port or detect_port()
     chunk_mode = args.chunk_size
 
-    print(f"Firmware: {args.firmware} ({len(full_data):,} bytes, {source_desc})", flush=True)
+    print(f"Firmware: {fw_path} ({len(full_data):,} bytes, {source_desc})", flush=True)
     print(f"Port:     {port} @ {args.baud} baud (chunk mode: {chunk_mode})", flush=True)
 
     bk: BK7231Serial | None = None
@@ -286,6 +327,7 @@ def main() -> int:
         skipped = 0
         written = 0
         addr = APP_START
+        sector_failures: dict[int, int] = {}
 
         while addr < end_addr:
             off = addr - APP_START
@@ -304,12 +346,16 @@ def main() -> int:
                 msg = str(err)
                 if "No response received" not in msg and "Incomplete response" not in msg:
                     raise
+                sector_failures[addr] = sector_failures.get(addr, 0) + 1
+                # Always drop out of 4K immediately; for 256B/128B only step down if
+                # the same sector fails twice (a single drop is usually a pogo pin bump).
                 if chunk_mode == "4k":
                     chunk_mode = "256"
-                elif chunk_mode == "256":
-                    chunk_mode = "128"
-                elif chunk_mode == "128":
-                    chunk_mode = "64"
+                elif sector_failures[addr] >= 2:
+                    if chunk_mode == "256":
+                        chunk_mode = "128"
+                    elif chunk_mode == "128":
+                        chunk_mode = "64"
                 print(
                     f"\n⚠️  Bootloader link lost at 0x{addr:06X} ({msg}).",
                     flush=True,
@@ -321,8 +367,8 @@ def main() -> int:
                     baud=args.baud,
                     timeout=args.timeout,
                     prompt=(
-                        f"Tap CEN (Pin 3) -> GND (or power-cycle USB) to resume at 0x{addr:06X} "
-                        f"using {chunk_mode}B chunks..."
+                        f"Re-seat jig & tap CEN (Pin 3) -> GND (or power-cycle USB) to resume at "
+                        f"0x{addr:06X} using {chunk_mode}B chunks..."
                     ),
                 )
                 continue
@@ -348,6 +394,13 @@ def main() -> int:
             print("Rebooting into ESPHome...", flush=True)
             bk.reboot_chip()
             print("Done! Device rebooted into ESPHome.", flush=True)
+    except SerialException as err:
+        print(
+            f"\n❌ Serial connection lost ({err}).\n"
+            "   Re-seat your CP2102 USB adapter and re-run — already-written sectors will be skipped automatically.",
+            file=sys.stderr,
+        )
+        return 1
     except KeyboardInterrupt:
         print("\nCancelled.", file=sys.stderr)
         return 130
